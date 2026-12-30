@@ -7,9 +7,12 @@
 function setCors(req, res) {
   const list = String(process.env.ALLOWED_ORIGIN || "*").split(",").map((s) => s.trim()).filter(Boolean);
   const origin = String(req.headers.origin || "");
+  // Pick the value from our own list (never the raw request header).
   let allow = list[0] || "*";
   if (list.includes("*")) allow = "*";
-  else if (origin && list.includes(origin)) allow = origin;
+  else {
+    for (const allowed of list) { if (allowed === origin) allow = allowed; }
+  }
   res.setHeader("Access-Control-Allow-Origin", allow);
   res.setHeader("Vary", "Origin");
 }
