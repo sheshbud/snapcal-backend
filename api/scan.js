@@ -6,7 +6,7 @@
 //   ANTHROPIC_API_KEY   (required) your sk-ant-... key
 //   ALLOWED_ORIGIN      (recommended) comma-separated, e.g.
 //                       https://getsylla.vercel.app,capacitor://localhost
-//   UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN  (required in production) scan balances
+//   KV_REST_API_URL / KV_REST_API_TOKEN (or UPSTASH_REDIS_REST_*)  (required in production) scan balances
 //   FREE_SCANS          (optional) free scans per new device, once ever, default 3
 //   SESSION_SECRET      (for Sign in with Apple) long random string
 //   APP_SHARED_KEY      (optional) a long random string; the app must send it too

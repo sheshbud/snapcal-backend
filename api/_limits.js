@@ -18,9 +18,12 @@ function setCors(req, res) {
 
 // --- Store -----------------------------------------------------------------
 // Scan balances are money, so production needs Upstash Redis (Vercel
-// Marketplace sets UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN).
+// Marketplace sets KV_REST_API_URL / KV_REST_API_TOKEN, or the older
+// UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN; either pair works).
 // Without it a small in-memory store is used: fine for local testing only.
-const hasRedis = () => !!(process.env.UPSTASH_REDIS_REST_URL && process.env.UPSTASH_REDIS_REST_TOKEN);
+const REDIS_URL = () => process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
+const REDIS_TOKEN = () => process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
+const hasRedis = () => !!(REDIS_URL() && REDIS_TOKEN());
 const mem = new Map();
 function memRun([cmd, key, ...a]) {
   const n = (v) => parseInt(v || "0", 10);
@@ -36,9 +39,9 @@ function memRun([cmd, key, ...a]) {
 }
 async function db(cmds) {
   if (!hasRedis()) return cmds.map(memRun);
-  const r = await fetch(process.env.UPSTASH_REDIS_REST_URL + "/pipeline", {
+  const r = await fetch(REDIS_URL() + "/pipeline", {
     method: "POST",
-    headers: { Authorization: "Bearer " + process.env.UPSTASH_REDIS_REST_TOKEN, "Content-Type": "application/json" },
+    headers: { Authorization: "Bearer " + REDIS_TOKEN(), "Content-Type": "application/json" },
     body: JSON.stringify(cmds),
   });
   if (!r.ok) throw new Error("store " + r.status);

@@ -96,7 +96,7 @@ one scan; a failed model call is refunded.
 
 | Env var | Needed for |
 |---|---|
-| `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | **Required in production.** Balances (add Upstash from the Vercel Marketplace). Without it, balances live in memory and vanish on restart. |
+| `KV_REST_API_URL`, `KV_REST_API_TOKEN` (or `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`) | **Required in production.** Balances (add Upstash from the Vercel Marketplace). Without it, balances live in memory and vanish on restart. |
 | `ALLOWED_ORIGIN` | Comma-separated: `https://getsylla.vercel.app,capacitor://localhost` |
 | `PACKS` | Product id to scans, e.g. `sylla_scans_10:10,sylla_scans_30:30` |
 | `RC_WEBHOOK_AUTH` | RevenueCat webhook Authorization header value (e.g. `Bearer <random>`) |
