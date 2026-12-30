@@ -87,3 +87,24 @@ The backend already returns the same shape the app expects, so the rest of the f
 ## Why this is the real fix
 
 The artifact preview can't make this call, which is why scanning failed there. A normal web server can, and a phone app talking to this server can too. This is the piece that turns the prototype into a shippable product. Everything else, the design, calendar, colors, reminders, export, manual entry, is already built.
+
+## Scan balance, purchases, and Sign in with Apple
+
+Every device gets `FREE_SCANS` (default 3) free scans, once. After that, scans
+come from packs bought in the iOS app. Photos, PDFs, and pasted text each cost
+one scan; a failed model call is refunded.
+
+| Env var | Needed for |
+|---|---|
+| `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | **Required in production.** Balances (add Upstash from the Vercel Marketplace). Without it, balances live in memory and vanish on restart. |
+| `ALLOWED_ORIGIN` | Comma-separated: `https://getsylla.vercel.app,capacitor://localhost` |
+| `PACKS` | Product id to scans, e.g. `sylla_scans_10:10,sylla_scans_30:30` |
+| `RC_WEBHOOK_AUTH` | RevenueCat webhook Authorization header value (e.g. `Bearer <random>`) |
+| `SESSION_SECRET` | Long random string; signs Sign in with Apple sessions |
+| `APPLE_BUNDLE_ID` | Defaults to `com.sheshbud.sylla` |
+| `APPLE_TEAM_ID`, `APPLE_KEY_ID`, `APPLE_PRIVATE_KEY` | Sign in with Apple key (.p8) so Delete account can revoke the Apple token |
+| `RC_SECRET_API_KEY` | Optional: Delete account also deletes the RevenueCat customer |
+| `FREE_GRANTS_PER_IP_DAY` | Optional, default 10: new-device free grants per IP per day |
+
+Endpoints: `GET/POST /api/scan` (balance / scan), `POST /api/auth` (`apple`, `delete`),
+`POST /api/rc-webhook` (RevenueCat).

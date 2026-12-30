@@ -6,9 +6,9 @@
 //   ANTHROPIC_API_KEY   (required) your sk-ant-... key
 //   ALLOWED_ORIGIN      (recommended) comma-separated, e.g.
 //                       https://getsylla.vercel.app,capacitor://localhost
-//   DAILY_SCAN_LIMIT    (optional) free scans per device per day, default 5
-//   DAILY_IP_SCAN_LIMIT (optional) per-IP backstop per day, default 25
-//   UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN  (recommended) durable daily counts
+//   UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN  (required in production) scan balances
+//   FREE_SCANS          (optional) free scans per new device, once ever, default 3
+//   SESSION_SECRET      (for Sign in with Apple) long random string
 //   APP_SHARED_KEY      (optional) a long random string; the app must send it too
 //
 // Abuse protection built in: requires a device id, rate-limits per device/IP,
@@ -16,7 +16,9 @@
 // Upstash Redis later (see REVIEW-CHECKLIST.md).
 
 const { sanitizeEvents, sanitizeText } = require("./_lib.js");
-const { setCors, DAILY_LIMIT, DAILY_IP_LIMIT, getCounts, bump, remainingFrom, OUT_MSG } = require("./_limits.js");
+const { setCors, cleanDevice, deviceAccount, ensureFreeGrant, getBalance, addBalance, spendOne } = require("./_limits.js");
+const { readSession } = require("./_auth.js");
+const OUT_MSG = "You're out of scans.";
 
 const WINDOW_MS = 60 * 60 * 1000; // 1 hour
 const MAX_PER_WINDOW = 25;        // scans per device/IP per hour
@@ -33,7 +35,6 @@ function rateLimited(key) {
 module.exports = async (req, res) => {
   setCors(req, res);
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, x-snapcal-device, x-snapcal-key");
   if (req.method === "OPTIONS") return res.status(200).end();
   if (req.method !== "POST" && req.method !== "GET") return res.status(405).json({ error: "Use POST" });
 
@@ -45,19 +46,24 @@ module.exports = async (req, res) => {
   }
 
   // Device verification: the app must identify itself with a device id
-  const device = (req.headers["x-snapcal-device"] || "").toString().slice(0, 100);
+  const device = cleanDevice(req.headers["x-snapcal-device"]);
   if (!device) return res.status(400).json({ error: "Missing device id" });
 
   // Rate limit by device, with IP as a backstop
   const ip = (req.headers["x-forwarded-for"] || "").toString().split(",")[0].trim() || "noip";
 
-  // Free daily limit (photos, PDFs, and pasted text all count).
-  // GET just reports how many scans are left today.
-  let counts;
-  try { counts = await getCounts(device, ip); }
-  catch (e) { console.error("limit store:", e.message); return res.status(503).json({ error: "Scanning is busy. Try again in a minute." }); }
-  if (req.method === "GET") return res.status(200).json({ remaining: remainingFrom(counts), limit: DAILY_LIMIT });
-  if (remainingFrom(counts) <= 0) return res.status(429).json({ error: OUT_MSG, remaining: 0, limit: DAILY_LIMIT });
+  // Scan balance: a signed-in Apple account, otherwise this device's guest
+  // account. New devices get their free scans once. Photos, PDFs, and pasted
+  // text all cost one scan. GET only reports the balance.
+  const appleSub = readSession(req);
+  const acct = appleSub ? "a_" + appleSub : deviceAccount(device);
+  let balance;
+  try {
+    await ensureFreeGrant(device, ip);
+    balance = await getBalance(acct);
+  } catch (e) { console.error("store:", e.message); return res.status(503).json({ error: "Scanning is busy. Try again in a minute." }); }
+  if (req.method === "GET") return res.status(200).json({ balance, account: acct, signedIn: !!appleSub });
+  if (balance <= 0) return res.status(402).json({ error: OUT_MSG, balance: 0 });
 
   if (rateLimited("d:" + device) || rateLimited("i:" + ip)) {
     return res.status(429).json({ error: "Too many scans. Try again later." });
@@ -107,10 +113,10 @@ Rules:
           { type: "text", text: prompt },
         ];
 
-    try { after = await bump(device, ip, 1); }
-    catch (e) { console.error("limit store:", e.message); return res.status(503).json({ error: "Scanning is busy. Try again in a minute." }); }
-    if (after.device > DAILY_LIMIT || after.ip > DAILY_IP_LIMIT) { await bump(device, ip, -1).catch(() => {}); return res.status(429).json({ error: OUT_MSG, remaining: 0, limit: DAILY_LIMIT }); }
-    const refund = () => bump(device, ip, -1).catch(() => {});
+    try { after = await spendOne(acct); }
+    catch (e) { console.error("store:", e.message); return res.status(503).json({ error: "Scanning is busy. Try again in a minute." }); }
+    if (after < 0) { after = null; return res.status(402).json({ error: OUT_MSG, balance: 0 }); }
+    const refund = () => addBalance(acct, 1).catch(() => {});
 
     const apiResp = await fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
@@ -149,9 +155,9 @@ Rules:
 
     const events = sanitizeEvents(items); // validate + strip injection before returning
 
-    return res.status(200).json({ cal: sanitizeText(cal), items: events, remaining: remainingFrom(after), limit: DAILY_LIMIT });
+    return res.status(200).json({ cal: sanitizeText(cal), items: events, balance: after });
   } catch (e) {
-    if (after) await bump(device, ip, -1).catch(() => {});
+    if (after !== null) await addBalance(acct, 1).catch(() => {});
     return res.status(500).json({ error: e.message || "Server error" });
   }
 };

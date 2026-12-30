@@ -1,9 +1,7 @@
-// Shared helpers: CORS allow-list and the free daily scan limit.
+// Shared helpers: CORS allow-list, the scan-balance store, and pack config.
 
 // ALLOWED_ORIGIN may list several origins separated by commas, e.g.
 //   https://getsylla.vercel.app,capacitor://localhost
-// The browser only accepts one origin per response, so echo the caller's
-// origin back when it is on the list.
 function setCors(req, res) {
   const list = String(process.env.ALLOWED_ORIGIN || "*").split(",").map((s) => s.trim()).filter(Boolean);
   const origin = String(req.headers.origin || "");
@@ -15,54 +13,82 @@ function setCors(req, res) {
   }
   res.setHeader("Access-Control-Allow-Origin", allow);
   res.setHeader("Vary", "Origin");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, x-snapcal-device, x-snapcal-key");
 }
 
-// Free daily scans per device, with a looser per-IP backstop so one person
-// can't dodge the limit by clearing app data, while a shared campus network
-// (many students behind one IP) still works.
-const DAILY_LIMIT = parseInt(process.env.DAILY_SCAN_LIMIT || "5", 10);
-const DAILY_IP_LIMIT = parseInt(process.env.DAILY_IP_SCAN_LIMIT || "25", 10);
-
-// Day boundary in US Eastern time so "tomorrow" matches the user's evening.
-function dayKey() {
-  return new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York" }).format(new Date());
-}
-
-// Durable counts need Upstash Redis (add it from the Vercel Marketplace; it
-// sets UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN). Without it the
-// counts live in memory and reset whenever a server instance restarts.
-const mem = new Map();
+// --- Store -----------------------------------------------------------------
+// Scan balances are money, so production needs Upstash Redis (Vercel
+// Marketplace sets UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN).
+// Without it a small in-memory store is used: fine for local testing only.
 const hasRedis = () => !!(process.env.UPSTASH_REDIS_REST_URL && process.env.UPSTASH_REDIS_REST_TOKEN);
-async function redis(cmds) {
+const mem = new Map();
+function memRun([cmd, key, ...a]) {
+  const n = (v) => parseInt(v || "0", 10);
+  switch (cmd) {
+    case "GET": return mem.has(key) ? String(mem.get(key)) : null;
+    case "SET": { if (a.includes("NX") && mem.has(key)) return null; mem.set(key, String(a[0])); return "OK"; }
+    case "INCRBY": { const v = n(mem.get(key)) + n(a[0]); mem.set(key, String(v)); return v; }
+    case "GETDEL": { const v = mem.has(key) ? String(mem.get(key)) : null; mem.delete(key); return v; }
+    case "DEL": { let c = 0; for (const k of [key, ...a]) if (mem.delete(k)) c++; return c; }
+    case "EXPIRE": return 1;
+    default: throw new Error("mem: unsupported " + cmd);
+  }
+}
+async function db(cmds) {
+  if (!hasRedis()) return cmds.map(memRun);
   const r = await fetch(process.env.UPSTASH_REDIS_REST_URL + "/pipeline", {
     method: "POST",
     headers: { Authorization: "Bearer " + process.env.UPSTASH_REDIS_REST_TOKEN, "Content-Type": "application/json" },
     body: JSON.stringify(cmds),
   });
-  if (!r.ok) throw new Error("redis " + r.status);
-  return (await r.json()).map((x) => x.result);
+  if (!r.ok) throw new Error("store " + r.status);
+  const out = await r.json();
+  for (const x of out) if (x.error) throw new Error("store: " + x.error);
+  return out.map((x) => x.result);
 }
-const TTL = 60 * 60 * 48;
 
-async function getCounts(device, ip) {
-  const d = "scan:" + dayKey() + ":d:" + device, i = "scan:" + dayKey() + ":i:" + ip;
-  if (hasRedis()) {
-    const [a, b] = await redis([["GET", d], ["GET", i]]);
-    return { device: parseInt(a || "0", 10), ip: parseInt(b || "0", 10) };
-  }
-  return { device: mem.get(d) || 0, ip: mem.get(i) || 0 };
-}
-async function bump(device, ip, by) {
-  const d = "scan:" + dayKey() + ":d:" + device, i = "scan:" + dayKey() + ":i:" + ip;
-  if (hasRedis()) {
-    const out = await redis([["INCRBY", d, by], ["EXPIRE", d, TTL], ["INCRBY", i, by], ["EXPIRE", i, TTL]]);
-    return { device: out[0], ip: out[2] };
-  }
-  if (mem.size > 20000) mem.clear();
-  mem.set(d, (mem.get(d) || 0) + by); mem.set(i, (mem.get(i) || 0) + by);
-  return { device: mem.get(d), ip: mem.get(i) };
-}
-const remainingFrom = (c) => Math.max(0, Math.min(DAILY_LIMIT - c.device, DAILY_IP_LIMIT - c.ip));
-const OUT_MSG = "You've used today's free scans. Come back tomorrow.";
+// --- Accounts and balances --------------------------------------------------
+// Guest account: "d_<device id>". Apple account: "a_<Apple user id>".
+// The same string is the RevenueCat app user id, so purchases land here.
+const FREE_SCANS = parseInt(process.env.FREE_SCANS || "3", 10);
+const FREE_GRANTS_PER_IP_DAY = parseInt(process.env.FREE_GRANTS_PER_IP_DAY || "10", 10);
+const cleanDevice = (v) => String(v || "").replace(/[^A-Za-z0-9-]/g, "").slice(0, 64);
+const deviceAccount = (device) => "d_" + device;
+const dayKey = () => new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York" }).format(new Date());
 
-module.exports = { setCors, DAILY_LIMIT, DAILY_IP_LIMIT, getCounts, bump, remainingFrom, OUT_MSG };
+// First time a device is seen it gets FREE_SCANS, once ever. A per-IP daily
+// cap on new grants stops someone farming free scans with fresh device ids.
+async function ensureFreeGrant(device, ip) {
+  const [fresh] = await db([["SET", "free:" + device, "1", "NX"]]);
+  if (fresh !== "OK") return;
+  const ipKey = "freeip:" + dayKey() + ":" + ip;
+  const [count] = await db([["INCRBY", ipKey, 1], ["EXPIRE", ipKey, 172800]]);
+  if (count > FREE_GRANTS_PER_IP_DAY) return;
+  await db([["INCRBY", "bal:" + deviceAccount(device), FREE_SCANS]]);
+}
+async function getBalance(acct) { const [v] = await db([["GET", "bal:" + acct]]); return parseInt(v || "0", 10); }
+async function addBalance(acct, n) { const [v] = await db([["INCRBY", "bal:" + acct, n]]); return v; }
+// Spend one scan atomically; returns the new balance, or -1 if there was none.
+async function spendOne(acct) {
+  const v = await addBalance(acct, -1);
+  if (v < 0) { await addBalance(acct, 1); return -1; }
+  return v;
+}
+
+// Pack product ids -> scans, e.g. "sylla_scans_10:10,sylla_scans_30:30".
+function packs() {
+  const m = {};
+  String(process.env.PACKS || "sylla_scans_10:10,sylla_scans_30:30").split(",").forEach((p) => {
+    const [id, n] = p.split(":").map((s) => (s || "").trim());
+    if (id && parseInt(n, 10) > 0) m[id] = parseInt(n, 10);
+  });
+  return m;
+}
+
+// Request body as an object (Vercel parses JSON bodies; tolerate raw strings).
+function readJson(req) {
+  if (req.body && typeof req.body === "object") return req.body;
+  try { return JSON.parse(String(req.body || "{}")); } catch (e) { return null; }
+}
+
+module.exports = { readJson, setCors, db, hasRedis, FREE_SCANS, cleanDevice, deviceAccount, ensureFreeGrant, getBalance, addBalance, spendOne, packs };
