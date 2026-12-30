@@ -4,7 +4,11 @@
 //
 // Env vars (set in Vercel project settings):
 //   ANTHROPIC_API_KEY   (required) your sk-ant-... key
-//   ALLOWED_ORIGIN      (recommended) e.g. https://snapcal.vercel.app  — locks CORS
+//   ALLOWED_ORIGIN      (recommended) comma-separated, e.g.
+//                       https://getsylla.vercel.app,capacitor://localhost
+//   DAILY_SCAN_LIMIT    (optional) free scans per device per day, default 5
+//   DAILY_IP_SCAN_LIMIT (optional) per-IP backstop per day, default 25
+//   UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN  (recommended) durable daily counts
 //   APP_SHARED_KEY      (optional) a long random string; the app must send it too
 //
 // Abuse protection built in: requires a device id, rate-limits per device/IP,
@@ -12,6 +16,7 @@
 // Upstash Redis later (see REVIEW-CHECKLIST.md).
 
 const { sanitizeEvents, sanitizeText } = require("./_lib.js");
+const { setCors, DAILY_LIMIT, DAILY_IP_LIMIT, getCounts, bump, remainingFrom, OUT_MSG } = require("./_limits.js");
 
 const WINDOW_MS = 60 * 60 * 1000; // 1 hour
 const MAX_PER_WINDOW = 25;        // scans per device/IP per hour
@@ -26,12 +31,11 @@ function rateLimited(key) {
 }
 
 module.exports = async (req, res) => {
-  const origin = process.env.ALLOWED_ORIGIN || "*";
-  res.setHeader("Access-Control-Allow-Origin", origin);
-  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+  setCors(req, res);
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type, x-snapcal-device, x-snapcal-key");
   if (req.method === "OPTIONS") return res.status(200).end();
-  if (req.method !== "POST") return res.status(405).json({ error: "Use POST" });
+  if (req.method !== "POST" && req.method !== "GET") return res.status(405).json({ error: "Use POST" });
 
   if (!process.env.ANTHROPIC_API_KEY) return res.status(500).json({ error: "Server missing ANTHROPIC_API_KEY" });
 
@@ -46,10 +50,20 @@ module.exports = async (req, res) => {
 
   // Rate limit by device, with IP as a backstop
   const ip = (req.headers["x-forwarded-for"] || "").toString().split(",")[0].trim() || "noip";
+
+  // Free daily limit (photos, PDFs, and pasted text all count).
+  // GET just reports how many scans are left today.
+  let counts;
+  try { counts = await getCounts(device, ip); }
+  catch (e) { console.error("limit store:", e.message); return res.status(503).json({ error: "Scanning is busy. Try again in a minute." }); }
+  if (req.method === "GET") return res.status(200).json({ remaining: remainingFrom(counts), limit: DAILY_LIMIT });
+  if (remainingFrom(counts) <= 0) return res.status(429).json({ error: OUT_MSG, remaining: 0, limit: DAILY_LIMIT });
+
   if (rateLimited("d:" + device) || rateLimited("i:" + ip)) {
     return res.status(429).json({ error: "Too many scans. Try again later." });
   }
 
+  let after = null;
   try {
     const body = typeof req.body === "string" ? JSON.parse(req.body || "{}") : (req.body || {});
     const { image, mediaType, isPdf } = body;
@@ -93,6 +107,11 @@ Rules:
           { type: "text", text: prompt },
         ];
 
+    try { after = await bump(device, ip, 1); }
+    catch (e) { console.error("limit store:", e.message); return res.status(503).json({ error: "Scanning is busy. Try again in a minute." }); }
+    if (after.device > DAILY_LIMIT || after.ip > DAILY_IP_LIMIT) { await bump(device, ip, -1).catch(() => {}); return res.status(429).json({ error: OUT_MSG, remaining: 0, limit: DAILY_LIMIT }); }
+    const refund = () => bump(device, ip, -1).catch(() => {});
+
     const apiResp = await fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
       headers: {
@@ -110,6 +129,7 @@ Rules:
     const data = await apiResp.json();
     if (data.error) {
       console.error("model error:", data.error.message);
+      await refund();
       return res.status(502).json({ error: "Model error" }); // do not echo model text to the client
     }
 
@@ -129,8 +149,9 @@ Rules:
 
     const events = sanitizeEvents(items); // validate + strip injection before returning
 
-    return res.status(200).json({ cal: sanitizeText(cal), items: events });
+    return res.status(200).json({ cal: sanitizeText(cal), items: events, remaining: remainingFrom(after), limit: DAILY_LIMIT });
   } catch (e) {
+    if (after) await bump(device, ip, -1).catch(() => {});
     return res.status(500).json({ error: e.message || "Server error" });
   }
 };
